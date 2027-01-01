@@ -1,0 +1,145 @@
+name: Patch SystemUI APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'Opsional: URL direct SystemUI.apk (kosongkan untuk pakai input/SystemUI.apk)'
+        required: false
+        default: ''
+      make_magisk_zip:
+        description: 'Buat juga flashable Magisk module zip (true/false)'
+        required: false
+        default: 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install tools (apktool, android-sdk build-tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget unzip zip jq xmlstarlet
+          mkdir -p work/tools work/out
+
+          # Apktool
+          APKTOOL_VER="2.10.0"
+          wget -q "https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_${APKTOOL_VER}.jar" -O work/tools/apktool.jar
+
+          # Android Command-Line Tools untuk zipalign & apksigner
+          CMDLINE_URL="https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+          wget -q "$CMDLINE_URL" -O /tmp/cmdline.zip
+          unzip -q /tmp/cmdline.zip -d /tmp/cmdline
+          mkdir -p /opt/android-sdk/cmdline-tools/latest
+          mv /tmp/cmdline/cmdline-tools/* /opt/android-sdk/cmdline-tools/latest/
+          yes | /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null
+          /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager "build-tools;34.0.0" >/dev/null
+
+      - name: Prepare input SystemUI.apk
+        run: |
+          if [ -n "${{ inputs.apk_url }}" ]; then
+            wget -q "${{ inputs.apk_url }}" -O work/SystemUI_orig.apk
+          elif [ -f "input/SystemUI.apk" ]; then
+            cp input/SystemUI.apk work/SystemUI_orig.apk
+          else
+            echo "ERROR: Tidak ada SystemUI.apk di input/ maupun apk_url."
+            exit 1
+          fi
+
+      - name: Decompile SystemUI.apk
+        run: |
+          java -jar work/tools/apktool.jar d -f -s work/SystemUI_orig.apk -o work/decoded
+
+      - name: Apply patches
+        run: |
+          chmod +x patches/apply_patches.sh
+          ./patches/apply_patches.sh work/decoded
+
+      - name: Rebuild SystemUI.apk
+        run: |
+          java -jar work/tools/apktool.jar b -f work/decoded -o work/SystemUI_unsigned.apk
+
+      - name: Zipalign & Sign APK
+        run: |
+          BUILD_TOOLS="/opt/android-sdk/build-tools/34.0.0"
+          "$BUILD_TOOLS/zipalign" -p -f 4 work/SystemUI_unsigned.apk work/SystemUI_aligned.apk
+
+          if [ -n "${{ secrets.KEYSTORE_B64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > work/tools/release.jks
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks work/tools/release.jks \
+              --ks-pass "pass:${{ secrets.KEYSTORE_PASS }}" \
+              --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
+              --key-pass "pass:${{ secrets.KEY_PASS }}" \
+              --out work/out/SystemUI-patched.apk \
+              work/SystemUI_aligned.apk
+          else
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks /opt/android-sdk/build-tools/34.0.0/apksigner.jar >/dev/null 2>&1 || true
+            keytool -genkeypair -v -keystore work/tools/debug.keystore \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks work/tools/debug.keystore \
+              --ks-pass pass:android --key-pass pass:android \
+              --out work/out/SystemUI-patched.apk \
+              work/SystemUI_aligned.apk
+          fi
+
+      - name: Package Magisk module zip
+        if: inputs.make_magisk_zip == 'true'
+        run: |
+          MOD_DIR="work/magisk_module"
+          mkdir -p "$MOD_DIR/META-INF/com/google/android"
+          mkdir -p "$MOD_DIR/system/priv-app/SystemUI"
+
+          cat <<'EOF' > "$MOD_DIR/module.prop"
+          id=oneui_qs_systemui_patch
+          name=SystemUI QS OneUI Patched
+          version=v1.0
+          versionCode=1
+          author=GitHubActions
+          description=Patched SystemUI APK via GitHub Actions
+          EOF
+
+          cat <<'EOF' > "$MOD_DIR/META-INF/com/google/android/update-binary"
+          #!/sbin/sh
+          TMPDIR=/dev/tmp
+          ui_print() { echo "ui_print $1"; echo "ui_print"; }
+          OUTFD=$2
+          ZIPFILE=$3
+          mkdir -p "$TMPDIR"
+          unzip -o "$ZIPFILE" 'module.prop' 'system/*' -d "$TMPDIR" >/dev/null
+          ui_print "- Installing SystemUI patch..."
+          mkdir -p /data/adb/modules/oneui_qs_systemui_patch
+          cp -rf "$TMPDIR/module.prop" "$TMPDIR/system" /data/adb/modules/oneui_qs_systemui_patch/
+          set_perm_recursive /data/adb/modules/oneui_qs_systemui_patch 0 0 0755 0644
+          ui_print "- Done. Reboot to test."
+          EOF
+
+          cat <<'EOF' > "$MOD_DIR/META-INF/com/google/android/updater-script"
+          #MAGISK
+          EOF
+
+          cp work/out/SystemUI-patched.apk "$MOD_DIR/system/priv-app/SystemUI/SystemUI.apk"
+          (cd "$MOD_DIR" && zip -qr "../out/SystemUI-OneUI-Magisk.zip" .)
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched-systemui
+          path: work/out/*
+          
